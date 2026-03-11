@@ -2,61 +2,100 @@ import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.utils.dataframe import dataframe_to_rows
 import re
+from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-# 建立UI窗口
 root = tk.Tk()
 root.title("Excel表分頁切割工具")
-root.geometry("400x300")
+root.geometry("420x320")
 
-# 定義變數
 file_path = tk.StringVar()
 column_options = []
-start_row = tk.IntVar(value=2)  # 預設從第2行開始
+start_row = tk.IntVar(value=2)  # 標題列
 
-# 選擇檔案路徑
 def choose_file():
-    path = filedialog.askopenfilename(filetypes=[("Excel files", "*.xlsx *.xls")])
+    path = filedialog.askopenfilename(filetypes=[("Excel files", "*.xlsx")])
     if path:
         file_path.set(path)
 
-# 載入Excel欄位並設置下拉選單
+def sanitize_sheet_name(name, existing_names):
+    name = str(name).strip()
+    name = re.sub(r'[\\/*?:\[\]]', "_", name)
+    if not name:
+        name = "未分類"
+    name = name[:31]
+
+    base = name
+    counter = 1
+    while name in existing_names:
+        suffix = f"_{counter}"
+        name = (base[:31 - len(suffix)] + suffix)
+        counter += 1
+    return name
+
+def find_last_nonempty_row(ws):
+    for row_idx in range(ws.max_row, 0, -1):
+        for cell in ws[row_idx]:
+            if cell.value is not None and str(cell.value).strip() != "":
+                return row_idx
+    return 0
+
+def find_total_row(ws, data_start_row):
+    # 優先找含公式的最後一列，視為總計列
+    for row_idx in range(ws.max_row, data_start_row, -1):
+        has_formula = False
+        has_value = False
+        for cell in ws[row_idx]:
+            if isinstance(cell.value, str) and cell.value.startswith("="):
+                has_formula = True
+            if cell.value is not None and str(cell.value).strip() != "":
+                has_value = True
+        if has_formula:
+            return row_idx
+        if has_value:
+            # 若最後有內容但沒公式，也可視需求調整
+            return row_idx
+    return None
+
+def adjust_formula_ranges(formula, new_start_row, new_end_row):
+    # 只替換同欄直向區間，例如 D3:D17 -> D3:D10
+    def repl(match):
+        col1 = match.group(1)
+        row1 = int(match.group(2))
+        col2 = match.group(3)
+        row2 = int(match.group(4))
+
+        # 只處理同欄範圍
+        if col1 != col2:
+            return match.group(0)
+
+        if new_start_row == new_end_row:
+            return f"{col1}{new_start_row}"
+        return f"{col1}{new_start_row}:{col2}{new_end_row}"
+
+    return re.sub(r'(\$?[A-Z]+)(\$?\d+):(\$?[A-Z]+)(\$?\d+)', repl, formula)
+
 def load_columns():
     if not file_path.get():
         messagebox.showerror("錯誤", "請先選擇Excel文件")
         return
-    
+
     try:
-        # 讀取Excel文件的第一個分頁並跳過指定行數
-        df = pd.read_excel(file_path.get(), sheet_name=0, header=start_row.get() - 1)
+        df = pd.read_excel(
+            file_path.get(),
+            sheet_name=0,
+            header=start_row.get() - 1
+        )
         global column_options
         column_options = df.columns.tolist()
-        
-        # 更新下拉選單選項並啟用選擇
-        column_dropdown['values'] = column_options
+        column_dropdown["values"] = column_options
         column_dropdown.config(state="readonly")
         if column_options:
-            column_dropdown.current(0)  # 預設選擇第一個欄位
+            column_dropdown.current(0)
     except Exception as e:
-        messagebox.showerror("錯誤", f"無法載入Excel欄位: {str(e)}")
+        messagebox.showerror("錯誤", f"無法載入Excel欄位: {e}")
 
-# 調整公式範圍
-def adjust_formula(formula, new_start_row, new_end_row):
-    # 使用正則表達式匹配範圍，假設範圍格式如 "D3:D17"
-    match = re.search(r'(\$?[A-Z]+\$?)(\d+):(\$?[A-Z]+\$?)(\d+)', formula)
-    if match:
-        col_start, _, col_end, _ = match.groups()
-        
-        # 如果範圍縮小到單一行，改為單儲存格引用
-        if new_start_row == new_end_row:
-            return f"{col_start}{new_start_row}"
-        else:
-            # 否則使用新範圍
-            return f"{col_start}{new_start_row}:{col_end}{new_end_row}"
-    return formula
-
-# 執行切割
 def split_excel():
     if not file_path.get():
         messagebox.showerror("錯誤", "請選擇Excel文件")
@@ -68,95 +107,110 @@ def split_excel():
         return
 
     try:
-        # 開啟Excel文件
-        wb = load_workbook(file_path.get())
-        sheet_name = wb.sheetnames[0]  # 使用第一個分頁作為模板
-        original_sheet = wb[sheet_name]
+        path = Path(file_path.get())
+        wb = load_workbook(path)
+        template_name = wb.sheetnames[0]
+        template_ws = wb[template_name]
 
-        # 將原始資料載入DataFrame
-        df = pd.read_excel(file_path.get(), sheet_name=sheet_name, header=start_row.get() - 1)
-        unique_values = df[selected_column].dropna().unique()  # 獲取分類欄位的唯一值
+        header_row = start_row.get()
+        data_start_row = header_row + 1
 
-        # 提取總計行（保留公式）
-        
-        total_row = list(original_sheet.iter_rows(min_row=original_sheet.max_row, max_row=original_sheet.max_row, values_only=False))
+        # 找真正的總計列，不用 max_row 直接判斷
+        total_row_idx = find_total_row(template_ws, data_start_row)
+        if not total_row_idx:
+            messagebox.showerror("錯誤", "找不到總計列")
+            return
 
-        # 為每個唯一值建立分頁
+        # 只讀資料區，不把總計列讀進 DataFrame
+        df = pd.read_excel(
+            path,
+            sheet_name=template_name,
+            header=header_row - 1
+        )
+
+        # 若最後一列其實是總計列，從 DataFrame 排除
+        # 用 Excel 實際資料列數推估：data_start_row ~ total_row_idx-1
+        expected_data_rows = total_row_idx - data_start_row
+        df = df.iloc[:expected_data_rows].copy()
+
+        if selected_column not in df.columns:
+            messagebox.showerror("錯誤", f"找不到欄位：{selected_column}")
+            return
+
+        unique_values = df[selected_column].fillna("未分類").unique()
+
+        total_row_cells = list(template_ws[total_row_idx])
+        existing_names = set(wb.sheetnames)
+
         for value in unique_values:
-            # 複製原始分頁
-            new_sheet = wb.copy_worksheet(original_sheet)
-            new_sheet.title = str(value)
+            sheet_title = sanitize_sheet_name(value, existing_names)
+            existing_names.add(sheet_title)
 
-            # 清空新分頁的數據區域
-            for row in new_sheet.iter_rows(min_row=start_row.get() + 1, max_row=new_sheet.max_row):
+            new_ws = wb.copy_worksheet(template_ws)
+            new_ws.title = sheet_title
+
+            # 清空原資料區 + 原總計列
+            clear_from = data_start_row
+            clear_to = total_row_idx
+            for row in new_ws.iter_rows(min_row=clear_from, max_row=clear_to):
                 for cell in row:
                     cell.value = None
 
-            # 將符合分類的資料填入新分頁
-            value_data = df[df[selected_column] == value]
-            for row_idx, row in enumerate(dataframe_to_rows(value_data, index=False, header=False), start=start_row.get() + 1):
-                for col_idx, cell_value in enumerate(row, start=1):
-                    new_sheet.cell(row=row_idx, column=col_idx, value=cell_value)
-            
-            # 計算新分頁中數據區域的範圍
-            last_data_row = start_row.get() + len(value_data)
+            value_data = df[df[selected_column].fillna("未分類") == value].copy()
 
-            # 將原始總計行的公式複製到新分頁的最後一行，並調整公式範圍
-            for col_idx, cell in enumerate(total_row[0], start=1):
-                new_cell = new_sheet.cell(row=last_data_row + 1, column=col_idx)
-                if isinstance(cell.value, str) and cell.value.startswith("="):
-                    # 嘗試調整公式中的範圍
-                    # 只調整公式中的第一個範圍（如SUM(D3:D17)或AVG(E3:E17)）
-                    def replace_range(match):
-                        func = match.group(1)
-                        col_start = match.group(2)
-                        row_start = match.group(3)
-                        col_end = match.group(4)
-                        # 新範圍
-                        new_start = start_row.get() + 1
-                        new_end = last_data_row
-                        if new_start == new_end:
-                            return f"{func}({col_start}{new_start})"
-                        else:
-                            return f"{func}({col_start}{new_start}:{col_end}{new_end})"
-                    # 支援SUM/AVG等常見函數
-                    formula = cell.value
-                    adjusted_formula = re.sub(
-                        r'([A-Z]+)\(\s*(\$?[A-Z]+)(\d+)\s*:\s*(\$?[A-Z]+)\d+\s*\)',
-                        replace_range,
-                        formula,
-                        count=1
+            # 寫入分類後資料
+            for row_idx, row_data in enumerate(
+                dataframe_to_rows(value_data, index=False, header=False),
+                start=data_start_row
+            ):
+                for col_idx, cell_value in enumerate(row_data, start=1):
+                    new_ws.cell(row=row_idx, column=col_idx, value=cell_value)
+
+            last_data_row = data_start_row + len(value_data) - 1
+            new_total_row = last_data_row + 1 if len(value_data) > 0 else data_start_row
+
+            # 重建總計列
+            for col_idx, src_cell in enumerate(total_row_cells, start=1):
+                dst_cell = new_ws.cell(row=new_total_row, column=col_idx)
+                value0 = src_cell.value
+
+                if isinstance(value0, str) and value0.startswith("="):
+                    dst_cell.value = adjust_formula_ranges(
+                        value0,
+                        data_start_row,
+                        last_data_row if len(value_data) > 0 else data_start_row
                     )
-                    new_cell.value = adjusted_formula
                 else:
-                    new_cell.value = cell.value
+                    dst_cell.value = value0
 
-            # 刪除多餘的空白行
-            if last_data_row + 2 < new_sheet.max_row:
-                new_sheet.delete_rows(last_data_row + 2, new_sheet.max_row - last_data_row - 1)
+            # 刪除原本多餘尾部列
+            final_keep_row = new_total_row
+            if final_keep_row < new_ws.max_row:
+                new_ws.delete_rows(final_keep_row + 1, new_ws.max_row - final_keep_row)
 
-        # 保存為新文件
-        save_path = file_path.get().replace(".xlsx", "_分頁切割.xlsx")
+        # 可選：保留模板原始分頁，若不要可刪掉
+        # del wb[template_name]
+
+        save_path = path.with_name(f"{path.stem}_分頁切割{path.suffix}")
         wb.save(save_path)
-        messagebox.showinfo("完成", f"已成功切割分頁，保存於: {save_path}")
+        messagebox.showinfo("完成", f"已成功切割分頁，保存於:\n{save_path}")
 
     except Exception as e:
-        messagebox.showerror("錯誤", f"操作失敗: {str(e)}")
+        messagebox.showerror("錯誤", f"操作失敗: {e}")
 
-# 建立UI元件
 tk.Label(root, text="Excel文件路徑:").pack(pady=5)
-tk.Entry(root, textvariable=file_path, width=40).pack()
+tk.Entry(root, textvariable=file_path, width=42).pack()
 tk.Button(root, text="選擇文件", command=choose_file).pack(pady=5)
 
-tk.Label(root, text="從第幾行開始計算:").pack(pady=5)
-tk.Entry(root, textvariable=start_row, width=5).pack()
+tk.Label(root, text="標題列在第幾行:").pack(pady=5)
+tk.Entry(root, textvariable=start_row, width=8).pack()
+
 tk.Button(root, text="載入欄位", command=load_columns).pack(pady=5)
 
 tk.Label(root, text="分類欄位名稱:").pack(pady=5)
-column_dropdown = ttk.Combobox(root, values=column_options, width=37, state="disabled")
+column_dropdown = ttk.Combobox(root, values=column_options, width=38, state="disabled")
 column_dropdown.pack()
 
 tk.Button(root, text="開始切割", command=split_excel).pack(pady=20)
 
-# 啟動窗口
 root.mainloop()
